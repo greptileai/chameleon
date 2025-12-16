@@ -266,15 +266,32 @@ export async function handler() {
       ? allCommits.filter(c => c.isMerge)
       : allCommits
 
-    // Helper to create choice list with optional "Load more" option
-    const createChoices = (commits: CommitInfo[], includeLoadMore: boolean) => {
-      const choices = commits.map(commit => ({
-        name: `${chalk.cyan(commit.sha.substring(0, 7))} ${commit.isMerge ? chalk.magenta('[PR]') : chalk.dim('[commit]')} ${commit.message} ${chalk.dim(`(${commit.date})`)}`,
-        value: commit.sha,
-        short: commit.sha.substring(0, 7)
-      }))
+    // Helper to create choice list with pinned navigation options
+    const createChoices = (commits: CommitInfo[], options: { includeLoadMore: boolean; includeGoBack: boolean }) => {
+      const choices: Array<{ name: string; value: string; short?: string } | inquirer.Separator> = []
 
-      if (includeLoadMore && hasMore) {
+      // Add "Go back" at top if we've loaded more pages
+      if (options.includeGoBack) {
+        choices.push({
+          name: chalk.green(`${figures.arrowUp} Back to top (newest commits)`),
+          value: '__GO_BACK__',
+          short: 'Back to top'
+        })
+        choices.push(new inquirer.Separator(chalk.dim('─'.repeat(50))))
+      }
+
+      // Add commit choices
+      commits.forEach(commit => {
+        choices.push({
+          name: `${chalk.cyan(commit.sha.substring(0, 7))} ${commit.isMerge ? chalk.magenta('[PR]') : chalk.dim('[commit]')} ${commit.message} ${chalk.dim(`(${commit.date})`)}`,
+          value: commit.sha,
+          short: commit.sha.substring(0, 7)
+        })
+      })
+
+      // Add "Load more" at bottom if more available
+      if (options.includeLoadMore && hasMore) {
+        choices.push(new inquirer.Separator(chalk.dim('─'.repeat(50))))
         choices.push({
           name: chalk.yellow(`${figures.arrowDown} Load more commits...`),
           value: '__LOAD_MORE__',
@@ -284,6 +301,9 @@ export async function handler() {
 
       return choices
     }
+
+    // Track if user has loaded more (to show "Go back" option)
+    let hasLoadedMore = false
 
     // Select PRE state with pagination
     let preAnswer: { preSha: string }
@@ -298,7 +318,13 @@ export async function handler() {
         return
       }
 
-      const preChoices = createChoices(displayCommits, true)
+      const preChoices = createChoices(displayCommits, {
+        includeLoadMore: true,
+        includeGoBack: hasLoadedMore
+      })
+
+      // Calculate pageSize to show all options without internal scrolling
+      const totalChoices = displayCommits.length + (hasMore ? 2 : 0) + (hasLoadedMore ? 2 : 0)
 
       preAnswer = await inquirer.prompt([
         {
@@ -306,7 +332,7 @@ export async function handler() {
           name: 'preSha',
           message: chalk.blue(`${figures.pointer} Select PRE state (starting point - older commit):`),
           choices: preChoices,
-          pageSize: 15
+          pageSize: Math.min(totalChoices, 20) // Cap at 20 to keep it manageable
         }
       ])
 
@@ -317,9 +343,10 @@ export async function handler() {
           const result = await fetchCommits(owner, repo, githubToken, currentPage)
           allCommits = [...allCommits, ...result.commits]
           hasMore = result.hasMore
+          hasLoadedMore = true
           spinner.stop()
 
-          // Update merge count if using merge only mode
+          // Update count
           if (useMergeOnly) {
             const mergeCount = allCommits.filter(c => c.isMerge).length
             console.log(chalk.dim(`  Now showing ${mergeCount} merged PRs\n`))
@@ -330,6 +357,30 @@ export async function handler() {
           spinner.stop()
           console.log(chalk.yellow(`  Failed to load more. Continuing with current list.\n`))
           hasMore = false
+        }
+        continue
+      }
+
+      if (preAnswer.preSha === '__GO_BACK__') {
+        // Reset to first page
+        spinner.start('Going back to newest commits...')
+        currentPage = 1
+        try {
+          const result = await fetchCommits(owner, repo, githubToken, 1)
+          allCommits = result.commits
+          hasMore = result.hasMore
+          hasLoadedMore = false
+          spinner.stop()
+
+          if (useMergeOnly) {
+            const mergeCount = allCommits.filter(c => c.isMerge).length
+            console.log(chalk.dim(`  Showing ${mergeCount} merged PRs\n`))
+          } else {
+            console.log(chalk.dim(`  Showing ${allCommits.length} commits\n`))
+          }
+        } catch (error) {
+          spinner.stop()
+          console.log(chalk.yellow(`  Failed to refresh. Continuing with current list.\n`))
         }
         continue
       }
@@ -353,7 +404,7 @@ export async function handler() {
     }
 
     // Select POST state (no need for load more since we're looking at newer commits)
-    const postChoices = createChoices(postCommits, false)
+    const postChoices = createChoices(postCommits, { includeLoadMore: false, includeGoBack: false })
 
     const postAnswer = await inquirer.prompt([
       {
@@ -361,7 +412,7 @@ export async function handler() {
         name: 'postSha',
         message: chalk.blue(`${figures.pointer} Select POST state (ending point - newer commit):`),
         choices: postChoices,
-        pageSize: 15
+        pageSize: Math.min(postCommits.length, 20)
       }
     ])
 
